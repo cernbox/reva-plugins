@@ -120,7 +120,7 @@ func (w *wrapper) GetMD(ctx context.Context, ref *provider.Reference, mdKeys []s
 	// and that the space is not in a blocked state
 	blockedPath := path.Join(w.conf.Namespace, blockedDirectory)
 	if strings.HasPrefix(res.Path, blockedPath) {
-		return nil, errtypes.NotFound("file is in a blocked space")
+		return nil, errtypes.Blocked("file is in a blocked space")
 	}
 
 	// We need to extract the mount ID based on the mapping template.
