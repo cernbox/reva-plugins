@@ -21,9 +21,11 @@ package manager
 import (
 	"bytes"
 	"context"
+	stderrors "errors"
 	"fmt"
 	"image"
 	"image/color"
+	"io"
 
 	"github.com/cernbox/reva-plugins/thumbnails/cache"
 	"github.com/cernbox/reva-plugins/thumbnails/cache/registry"
@@ -40,6 +42,8 @@ import (
 	_ "image/gif"
 	_ "image/jpeg"
 	_ "image/png"
+
+	hhtiff "github.com/hhrutter/tiff"
 )
 
 // FileType is the output format of the thumbnail
@@ -52,6 +56,8 @@ const (
 	JPEGType
 	// BMPType is the value to specify a BMP output
 	BMPType
+	// TIFFType is the value to specify a TIFF output
+	TIFFType
 )
 
 // Config is the config for the Thumbnail service
@@ -103,16 +109,32 @@ func (t *Thumbnail) GetThumbnail(ctx context.Context, file, etag string, width, 
 
 	log.Debug().Msg("thumbnails: cache miss")
 
-	// the thumbnail was not found in the cache
 	r, err := t.downloader.Download(ctx, file, "")
 	if err != nil {
 		return nil, "", errors.Wrap(err, "thumbnails: error downloading file "+file)
 	}
 	defer r.Close()
 
-	img, _, err := image.Decode(r)
-	log.Debug().Err(err).Msgf("thumbnails: finished decoding %s", file)
+	// Buffer the file so we can retry with a different decoder if needed.
+	raw, err := io.ReadAll(r)
+	if err != nil {
+		return nil, "", errors.Wrap(err, "thumbnails: error reading file "+file)
+	}
 
+	img, _, err := image.Decode(bytes.NewReader(raw))
+	if err != nil && stderrors.Is(err, io.ErrUnexpectedEOF) {
+		// Some TIFFs (e.g. scanner output) have LZW streams without an EOI code,
+		// which x/image/tiff rejects. hhrutter/tiff tolerates them.
+		alt, altErr := hhtiff.Decode(bytes.NewReader(raw))
+		if altErr == nil {
+			log.Info().Msgf("thumbnails: decoded %s with fallback tiff decoder", file)
+			img, err = alt, nil
+		} else {
+			log.Warn().Err(altErr).Msgf("thumbnails: fallback tiff decoder also failed for %s", file)
+		}
+	} else {
+		log.Debug().Err(err).Msgf("thumbnails: finished decoding %s", file)
+	}
 	if err != nil {
 		return nil, "", errors.Wrap(err, "thumbnails: error decoding file "+file)
 	}
@@ -140,7 +162,7 @@ func (t *Thumbnail) GetThumbnail(ctx context.Context, file, etag string, width, 
 	err = t.cache.Set(file, etag, width, height, data)
 
 	if err != nil {
-		log.Warn().Msg("failed to save data into the cache")
+		log.Warn().Msgf("failed to save data into the cache for %s", file)
 	} else {
 		t.log.Debug().Msg("saved thumbnail into cache")
 	}
@@ -174,6 +196,8 @@ func getMimeType(ttype FileType) string {
 		return mime.Detect(false, ".png")
 	case BMPType:
 		return mime.Detect(false, ".bmp")
+	case TIFFType:
+		return mime.Detect(false, ".tiff")
 	default:
 		return mime.Detect(false, ".jpg")
 	}
@@ -185,6 +209,8 @@ func (t *Thumbnail) getEncoderFormat(ttype FileType) (imaging.Format, []imaging.
 		return imaging.PNG, nil
 	case BMPType:
 		return imaging.BMP, nil
+	case TIFFType:
+		return imaging.TIFF, nil
 	default:
 		return imaging.JPEG, []imaging.EncodeOption{imaging.JPEGQuality(t.c.Quality)}
 	}
