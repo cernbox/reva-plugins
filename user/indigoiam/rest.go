@@ -420,10 +420,13 @@ func (m *manager) FindUsers(ctx context.Context, query string, filters []*userpb
 }
 
 func (m *manager) GetUserGroups(ctx context.Context, uid *userpb.UserId) ([]string, error) {
-	if cached, err := m.cache.GetGroups(ctx, uid.OpaqueId); err == nil {
-		return cached, nil
-	}
+	return m.cache.GetOrFetchGroups(ctx, uid.OpaqueId, func(ctx context.Context) ([]string, error) {
+		return m.fetchUserGroups(ctx, uid)
+	})
+}
 
+// fetchUserGroups queries IAM for the groups of uid and caches them.
+func (m *manager) fetchUserGroups(ctx context.Context, uid *userpb.UserId) ([]string, error) {
 	iamUUID, err := m.cache.GetIAMUUID(ctx, uid.OpaqueId)
 	if err != nil {
 		// Not indexed yet: assume OpaqueId already is the UUID.
