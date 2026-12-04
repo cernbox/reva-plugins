@@ -595,11 +595,13 @@ type GroupsResponse struct {
 }
 
 func (m *manager) GetUserGroups(ctx context.Context, uid *userpb.UserId) ([]string, error) {
-	cachedGroups, err := m.cache.GetGroups(ctx, uid.OpaqueId)
-	if err == nil {
-		return cachedGroups, nil
-	}
+	return m.cache.GetOrFetchGroups(ctx, uid.OpaqueId, func(ctx context.Context) ([]string, error) {
+		return m.fetchUserGroups(ctx, uid)
+	})
+}
 
+// fetchUserGroups queries the API for the groups of uid and caches them.
+func (m *manager) fetchUserGroups(ctx context.Context, uid *userpb.UserId) ([]string, error) {
 	groups := make(utils.Set[string])
 
 	log := appctx.GetLogger(ctx)
@@ -612,8 +614,11 @@ func (m *manager) GetUserGroups(ctx context.Context, uid *userpb.UserId) ([]stri
 			log.Error().Err(err).Msgf("failed to fetch external identities for lightweight user")
 			return nil, err
 		}
-		uid.ExternalIdentities = extIds
-		uids = list.Map(uid.ExternalIdentities, func(id *userpb.ExternalIdentity) string { return id.OpaqueId })
+
+		// Since uid is a pointer, we might have multiple callers modifying the same object at the same time
+		// if we set `uid.Externalidentities = ...``
+		// since at the moment no one reads this field anyway, we just don't set it
+		uids = list.Map(extIds, func(id *userpb.ExternalIdentity) string { return id.OpaqueId })
 	} else {
 		uids = []string{uid.OpaqueId}
 	}
