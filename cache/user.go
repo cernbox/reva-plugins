@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -11,6 +12,7 @@ import (
 	userpb "github.com/cs3org/go-cs3apis/cs3/identity/user/v1beta1"
 	"github.com/cs3org/reva/v3/pkg/appctx"
 	"github.com/cs3org/reva/v3/pkg/errtypes"
+	"golang.org/x/sync/singleflight"
 )
 
 // Key schema:
@@ -38,6 +40,7 @@ type UserCache struct {
 	pools         *redispools.RedisPools
 	userTTLSecs   int // 5 × fetch_interval
 	groupsTTLSecs int // group membership TTL
+	groupsFlight  singleflight.Group
 }
 
 // NewUserCache creates a UserCache.
@@ -194,6 +197,32 @@ func (c *UserCache) GetGroups(ctx context.Context, opaqueID string) ([]string, e
 		return nil, err
 	}
 	return groups, nil
+}
+
+// GetOrFetchGroups returns the cached groups of a user. On a miss, it calls
+// fetch, which queries the group API and stores the result. Concurrent
+// misses for the same user share one fetch call and its result.
+func (c *UserCache) GetOrFetchGroups(ctx context.Context, opaqueID string, fetch func(context.Context) ([]string, error)) ([]string, error) {
+	if groups, err := c.GetGroups(ctx, opaqueID); err == nil {
+		return groups, nil
+	}
+
+	fetchCtx := context.WithoutCancel(ctx)
+	// use singleflight: deduplicates identical, in-flight requests so expensive
+	// work runs once while waiting goroutines share the result
+	ch := c.groupsFlight.DoChan(strings.ToLower(opaqueID), func() (any, error) {
+		return fetch(fetchCtx)
+	})
+	select {
+	case res := <-ch:
+		if res.Err != nil {
+			return nil, res.Err
+		}
+		// Callers share the slice: give each one its own copy.
+		return slices.Clone(res.Val.([]string)), nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 // GroupsKeyOwner returns the OpaqueId of the user whose group membership list
