@@ -66,7 +66,7 @@ func InitAPITokenManager(conf map[string]interface{}) (*APITokenManager, error) 
 	}
 
 	tr := &http.Transport{
-		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+		TLSClientConfig: &tls.Config{},
 	}
 
 	client := httpclient.New(httpclient.RoundTripper(tr), httpclient.Timeout(time.Duration(c.Timeout*int64(time.Second))))
