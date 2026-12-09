@@ -42,6 +42,8 @@ import (
 	"github.com/cs3org/reva/v3/pkg/user"
 	"github.com/cs3org/reva/v3/pkg/utils/cfg"
 	"github.com/cs3org/reva/v3/pkg/utils/list"
+	"golang.org/x/sync/singleflight"
+	"google.golang.org/protobuf/proto"
 )
 
 func init() {
@@ -52,6 +54,9 @@ type manager struct {
 	conf            *config
 	cache           *cache.UserCache
 	apiTokenManager *revautils.APITokenManager
+	// extIDsFlight deduplicates concurrent external identity lookups.
+	// A pointer, because RevaPlugin copies the manager.
+	extIDsFlight *singleflight.Group
 }
 
 func (manager) RevaPlugin() reva.PluginInfo {
@@ -130,7 +135,7 @@ func (c *config) ApplyDefaults() {
 
 // New returns a user manager implementation that makes calls to the GRAPPA API.
 func New(ctx context.Context, m map[string]interface{}) (user.Manager, error) {
-	mgr := &manager{}
+	mgr := &manager{extIDsFlight: &singleflight.Group{}}
 	err := mgr.Configure(m, ctx)
 	if err != nil {
 		return nil, err
@@ -412,6 +417,49 @@ func (m *manager) fetchExternalIdentities(ctx context.Context, email string) ([]
 	return identities, nil
 }
 
+// getExternalIdentities is fetchExternalIdentities, with concurrent lookups
+// for the same email sharing one API call.
+func (m *manager) getExternalIdentities(ctx context.Context, email string) ([]*userpb.ExternalIdentity, error) {
+	fetchCtx := context.WithoutCancel(ctx)
+	ch := m.extIDsFlight.DoChan(strings.ToLower(email), func() (any, error) {
+		return m.fetchExternalIdentities(fetchCtx, email)
+	})
+	select {
+	case res := <-ch:
+		if res.Err != nil {
+			return nil, res.Err
+		}
+		// Callers share the result: give each one its own copies.
+		shared := res.Val.([]*userpb.ExternalIdentity)
+		return list.Map(shared, func(id *userpb.ExternalIdentity) *userpb.ExternalIdentity {
+			return proto.Clone(id).(*userpb.ExternalIdentity)
+		}), nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// loadExternalIdentities sets u.Id.ExternalIdentities for a lightweight user
+// that does not have them yet, and caches the user with them. The bulk sync
+// rewrites cached users without them, so they are fetched again at most once
+// per sync interval. On error u is left unchanged: the identities are optional
+// here, and GetUserGroups fetches them itself when needed.
+func (m *manager) loadExternalIdentities(ctx context.Context, u *userpb.User) {
+	if u.GetId().GetType() != userpb.UserType_USER_TYPE_LIGHTWEIGHT || len(u.Id.ExternalIdentities) > 0 {
+		return
+	}
+	log := appctx.GetLogger(ctx)
+	extIds, err := m.getExternalIdentities(ctx, u.Id.OpaqueId)
+	if err != nil {
+		log.Warn().Err(err).Str("user", u.Id.OpaqueId).Msg("rest: failed to fetch external identities")
+		return
+	}
+	u.Id.ExternalIdentities = extIds
+	if err := m.cache.StoreUser(u); err != nil {
+		log.Error().Err(err).Msg("rest: error caching user details")
+	}
+}
+
 func (m *manager) notifyLifecycleManager(ctx context.Context, user *userpb.User) error {
 	log := appctx.GetLogger(ctx)
 	// call the lifecycle daemon if configured
@@ -454,9 +502,10 @@ func (m *manager) GetUser(ctx context.Context, uid *userpb.UserId, skipFetchingG
 			return nil, err
 		}
 	}
+	m.loadExternalIdentities(ctx, u)
 
 	if !skipFetchingGroups {
-		userGroups, err := m.GetUserGroups(ctx, uid)
+		userGroups, err := m.GetUserGroups(ctx, u.Id)
 		if err != nil {
 			return nil, err
 		}
@@ -487,6 +536,7 @@ func (m *manager) GetUserByClaim(ctx context.Context, claim, value string, skipF
 			return nil, err
 		}
 	}
+	m.loadExternalIdentities(ctx, u)
 
 	if !skipFetchingGroups {
 		userGroups, err := m.GetUserGroups(ctx, u.Id)
@@ -609,15 +659,15 @@ func (m *manager) fetchUserGroups(ctx context.Context, uid *userpb.UserId) ([]st
 	// system knows them are stored in `ExternalIdentities`
 	uids := []string{}
 	if uid.Type == userpb.UserType_USER_TYPE_LIGHTWEIGHT {
-		extIds, err := m.fetchExternalIdentities(ctx, uid.OpaqueId)
-		if err != nil {
-			log.Error().Err(err).Msgf("failed to fetch external identities for lightweight user")
-			return nil, err
+		// Read-only: uid may belong to another caller (see GetOrFetchGroups).
+		extIds := uid.GetExternalIdentities()
+		if len(extIds) == 0 {
+			var err error
+			if extIds, err = m.getExternalIdentities(ctx, uid.OpaqueId); err != nil {
+				log.Error().Err(err).Msgf("failed to fetch external identities for lightweight user")
+				return nil, err
+			}
 		}
-
-		// Since uid is a pointer, we might have multiple callers modifying the same object at the same time
-		// if we set `uid.Externalidentities = ...``
-		// since at the moment no one reads this field anyway, we just don't set it
 		uids = list.Map(extIds, func(id *userpb.ExternalIdentity) string { return id.OpaqueId })
 	} else {
 		uids = []string{uid.OpaqueId}
